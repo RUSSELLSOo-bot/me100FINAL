@@ -9,10 +9,12 @@ from machine import Pin, SPI
 class Screen:
     def __init__(self):
         Pin(21, Pin.OUT, value=1)  # screen power
+        time.sleep_ms(200)         # cold boot: let the screen's power settle first
         self.spi = SPI(1, 40_000_000, sck=Pin(36), mosi=Pin(35))
-        self.cs, self.dc = Pin(7, Pin.OUT), Pin(39, Pin.OUT)
+        self.cs, self.dc = Pin(7, Pin.OUT, value=1), Pin(39, Pin.OUT)
         rst = Pin(40, Pin.OUT)
         rst(0); time.sleep_ms(50); rst(1); time.sleep_ms(150)
+        self.cmd(0x01); time.sleep_ms(150)  # software reset too
         self.cmd(0x11); time.sleep_ms(120)
         self.cmd(0x3A, b"\x55"); self.cmd(0x36, b"\x60"); self.cmd(0x21); self.cmd(0x29)
         self.cmd(0x2A, b"\x00\x28\x01\x17"); self.cmd(0x2B, b"\x00\x35\x00\xbb")  # 240x135
