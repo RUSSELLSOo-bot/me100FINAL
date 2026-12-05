@@ -8,11 +8,19 @@
 # ARM (or this board's BOOT): DISARMED -> ARMING (3 s calibration, keep still) -> IDLE
 # DISARM (or BOOT):           any other state -> DISARMED (only way out of STOLEN)
 #
-#   IDLE/TAMPERING -> STOLEN     force critical OR (force warning AND separation)
+# Load cell and ultrasonic each keep a moving average (seeded during ARMING). A reading
+# "out of band" = further than LC_BAND / US_BAND from its sensor's average. While armed,
+# out-of-band samples are NOT added to the average, so a real change can't be absorbed.
+#
+#   IDLE/TAMPERING -> STOLEN     load cell out of band for LC_MS
+#                                OR ultrasonic out of band for US_MS
 #                                OR sustained motion            (checked first)
-#   IDLE -> TAMPERING            force warning OR motion OR separation
+#   IDLE -> TAMPERING            any out-of-band reading OR motion
 #   TAMPERING -> IDLE            none of those for 5 s
 #   STOLEN                       latched, tune plays + servo sweeps until disarmed
+#
+# Screen/handheld show the load in grams: abs(raw) / lc.cal (no tare).
+# The state machine itself works on raw counts.
 import sys, time, math, network, espnow
 from time import ticks_ms, ticks_diff
 from machine import I2C, Pin
@@ -34,13 +42,15 @@ HAS_SCREEN = "ESP32S3" in sys.implementation._machine  # only the S3 TFT has the
 
 # ---- Thresholds -----------------------------------
 CAL_MS = 3000
-MIN_FORCE = 0.0             # should be 50 g: clamp baseline below this -> arming fails
-WARN_LOSS, CRIT_LOSS = 0.15, 0.60
-FORCE_MS = 500
+AVG_N = 100                   # moving-average window, samples (both sensors ~10 Hz -> ~5 s)
+MIN_CAL_SAMPLES = 5          # arming fails with fewer readings than this from a sensor
+LC_BAND = 2000               # raw HX711 counts from the average (2 g at cal=1000)
+LC_MS = 500                  # load cell must stay out of band this long -> STOLEN
+US_BAND = 3.0                # cm from the average
+US_MS = 500                  # ultrasonic must stay out of band this long -> STOLEN
 ACCEL_TH = 0.15              # g above/below 1 g  (= 1.5 m/s^2)
 GYRO_TH = 10.0               # deg/s
 MOTION_MS, SUSTAINED_MS, GAP_MS = 300, 1000, 200
-SEP_CM, SEP_MS = 3.0, 500
 CLEAR_MS = 5000
 
 # ---- Servo sweep while STOLEN (same as servo_speaker_test.py) --------------
@@ -85,8 +95,8 @@ us = Ultrasonic(US_TRIG, US_ECHO)
 btn = Pin(BTN_PIN, Pin.IN, Pin.PULL_UP if BTN_PIN == 0 else None)  # 38 has no internal pull-up
 show("STARTING\nLOAD CELL\n(waiting\nfor HX711)")
 lc = HX711(HX_DT, HX_SCK, cal=1000.0)  # hangs here if the HX711 is not answering
-# no tare: force is the raw reading / cal (offset 0), so a clamp already
-# loaded at power-up still reads its real force
+# no tare: grams shown = raw / cal (offset 0), so a clamp already loaded at power-up
+# still reads its real force. The state machine compares raw counts.
 show("DISARMED\nBOOT=arm")
 
 # ---- ESP-NOW ----------------------------------------------------------------
@@ -114,6 +124,29 @@ def held(name, cond, now):
     return ticks_diff(now, since.setdefault(name, now))
 
 
+class MovingAvg:
+    """Mean of the last n samples (ring buffer)."""
+    def __init__(self, n):
+        self.buf, self.n = [0.0] * n, n
+        self.reset()
+
+    def reset(self):
+        self.i = self.count = 0
+
+    def add(self, x):
+        self.buf[self.i] = x
+        self.i = (self.i + 1) % self.n
+        self.count = min(self.count + 1, self.n)
+
+    def mean(self):  # None until the first sample
+        return sum(self.buf[:self.count]) / self.count if self.count else None
+
+
+def out_of_band(avg, x, band):
+    m = avg.mean()
+    return x is not None and m is not None and abs(x - m) > band
+
+
 def go(new, why):
     global state, entered, servo_deg, servo_dir
     print("%s -> %s: %s" % (state, new, why))
@@ -126,10 +159,10 @@ def go(new, why):
         servo.off()          # stop sweeping (signal held low)
 
 
-force = dist = None
+raw = dist = None            # raw = latest HX711 counts, dist = latest good cm
 a = w = 0.0
-f0 = d0 = None
-cal_f, cal_d, cal_moved = [], [], False
+lc_avg, us_avg = MovingAvg(AVG_N), MovingAvg(AVG_N)
+cal_moved = False
 move_start, last_move = None, 0
 last_ping = last_draw = last_servo = 0
 servo_deg, servo_dir = float(SERVO_LOW), 1
@@ -141,13 +174,20 @@ try:
         now = ticks_ms()
 
         # ---- Sensors (none of these block for long) ----
+        # Each new sample goes into its moving average, except out-of-band samples while
+        # armed (IDLE/TAMPERING): those must not drag the baseline toward the thief.
+        armed = state in ("IDLE", "TAMPERING")
         if lc.dt.value() == 0:                  # HX711 has a new sample
-            force = abs(lc.grams(1))            # direction of the load doesn't matter
+            raw = lc.read()
+            if not (armed and out_of_band(lc_avg, raw, LC_BAND)):
+                lc_avg.add(raw)
         if ticks_diff(now, last_ping) >= 100:   # ultrasonic at 10 Hz
             last_ping = now
             d = us.cm()
             if d is not None:
                 dist = d                        # keep last good reading
+                if not (armed and out_of_band(us_avg, d, US_BAND)):
+                    us_avg.add(d)
         # IMU: a timeout must not stop the loop. On error: no motion data, retry in 1 s.
         a = w = 0.0
         if imu is None and ticks_diff(now, last_imu_try) >= 1000:
@@ -182,48 +222,46 @@ try:
             cmd, src = (b"ARM" if state == "DISARMED" else b"DISARM"), "button"
         btn_prev = b
         if cmd == b"ARM" and state == "DISARMED":
-            cal_f, cal_d, cal_moved = [], [], False
+            lc_avg.reset()                      # fresh baseline: clamp may have changed
+            us_avg.reset()
+            cal_moved = False
             go("ARMING", src)
         elif cmd == b"DISARM" and state != "DISARMED":
             go("DISARMED", src)
 
         # ---- State machine ----
         if state == "ARMING":
-            if force is not None:
-                cal_f.append(force)
-            if dist is not None:
-                cal_d.append(dist)
+            # the moving averages fill up from the sensor block above
             cal_moved = cal_moved or motion_ms > MOTION_MS
             if ticks_diff(now, entered) >= CAL_MS:
                 if imu is None:
                     go("DISARMED", "IMU not responding")
                 elif cal_moved:
                     go("DISARMED", "moved while arming")
-                elif not cal_d:
+                elif us_avg.count < MIN_CAL_SAMPLES:
                     go("DISARMED", "no ultrasonic reading")
-                elif not cal_f or sum(cal_f) / len(cal_f) < MIN_FORCE:
-                    go("DISARMED", "clamp force below %.0f g" % MIN_FORCE)
+                elif lc_avg.count < MIN_CAL_SAMPLES:
+                    go("DISARMED", "no load cell reading")
                 else:
-                    f0 = sum(cal_f) / len(cal_f)
-                    d0 = sum(cal_d) / len(cal_d)
                     since.clear()
-                    go("IDLE", "F0=%.0f g, d0=%.1f cm" % (f0, d0))
+                    go("IDLE", "LC avg=%d, US avg=%.1f cm" % (lc_avg.mean(), us_avg.mean()))
 
         elif state in ("IDLE", "TAMPERING"):
-            loss = (f0 - force) / f0 if f0 > 0 else 0  # f0 = 0 possible while MIN_FORCE = 0
-            warn = held("warn", loss >= WARN_LOSS, now) >= FORCE_MS
-            crit = held("crit", loss >= CRIT_LOSS, now) >= FORCE_MS
-            sep = held("sep", abs(dist - d0) >= SEP_CM, now) >= SEP_MS
+            lc_out = out_of_band(lc_avg, raw, LC_BAND)
+            us_out = out_of_band(us_avg, dist, US_BAND)
+            lc_trip = held("lc", lc_out, now) >= LC_MS
+            us_trip = held("us", us_out, now) >= US_MS
             motion = motion_ms >= MOTION_MS
             sustained = motion_ms >= SUSTAINED_MS
-            why = ", ".join(n for n, v in (("force critical", crit), ("force warning", warn),
-                                           ("separation", sep), ("sustained motion", sustained),
-                                           ("motion", motion)) if v)
-            if crit or (warn and sep) or sustained:
+            why = ", ".join(n for n, v in (("load cell", lc_trip), ("ultrasonic", us_trip),
+                                           ("sustained motion", sustained), ("motion", motion),
+                                           ("load cell blip", lc_out), ("ultrasonic blip", us_out))
+                            if v)
+            if lc_trip or us_trip or sustained:
                 go("STOLEN", why)
-            elif state == "IDLE" and (warn or sep or motion):
+            elif state == "IDLE" and (lc_out or us_out or motion):
                 go("TAMPERING", why)
-            elif state == "TAMPERING" and held("quiet", not (warn or sep or motion), now) >= CLEAR_MS:
+            elif state == "TAMPERING" and held("quiet", not (lc_out or us_out or motion), now) >= CLEAR_MS:
                 go("IDLE", "quiet for 5 s")
 
         # ---- Servo sweep while STOLEN (non-blocking, like the tune) ----
@@ -241,9 +279,9 @@ try:
         # ---- Screen + radio (4 Hz): the handheld shows the same text ----
         if ticks_diff(now, last_draw) >= 250:
             last_draw = now
-            text = "%s\n%s g\n%s\n%s" % (
+            text = "%s\n%s\n%s\n%s" % (
                 state[:10],
-                "--" if force is None else "%.0f" % force,
+                "--" if raw is None else "%.0f g" % abs(raw / lc.cal),
                 "no echo" if dist is None else "%.1f cm" % dist,
                 "IMU ERR" if imu is None else "A%.2f G%.0f" % (a, w))
             show(text)                             # screen + terminal
