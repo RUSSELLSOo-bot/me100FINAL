@@ -21,23 +21,27 @@ class Screen:
         Pin(45, Pin.OUT, value=1)  # backlight
         self.buf = bytearray(240 * 135 * 2)
         self.fb = framebuf.FrameBuffer(self.buf, 240, 135, framebuf.RGB565)
-        self.small = framebuf.FrameBuffer(bytearray(80), 80, 8, framebuf.MONO_HLSB)
+        self.small = framebuf.FrameBuffer(bytearray(240), 240, 8, framebuf.MONO_HLSB)  # 1 line
 
     def cmd(self, c, d=None):
         self.cs(0); self.dc(0); self.spi.write(bytes([c]))
         if d: self.dc(1); self.spi.write(d)
         self.cs(1)
 
-    def show(self, s, size=3):  # "\n" starts a new line; up to 10 chars per line at size 3
+    def show(self, s, size=None):  # "\n" starts a new line
+        # size None = auto: 3 for up to 5 lines (10 chars each),
+        #                   2 for up to 7 lines (15 chars), else 1 (30 chars)
         lines = str(s).split("\n")
+        if size is None:
+            size = 3 if len(lines) <= 5 else 2 if len(lines) <= 7 else 1
         self.fb.fill(0)
-        y0 = (135 - len(lines) * 10 * size) // 2
+        y0 = max(0, (135 - len(lines) * 9 * size) // 2)  # 9 px per line: 8 font + 1 gap
         for i, line in enumerate(lines):
-            line = line[:80 // 8]
+            line = line[:240 // (8 * size)]          # what fits across the screen
             self.small.fill(0); self.small.text(line, 0, 0, 1)
             for y in range(8):
                 for x in range(len(line) * 8):
                     if self.small.pixel(x, y):
-                        self.fb.fill_rect(x * size, y0 + (i * 10 + y) * size,
+                        self.fb.fill_rect(x * size, y0 + (i * 9 + y) * size,
                                           size, size, 0xFFFF)
         self.cmd(0x2C, self.buf)

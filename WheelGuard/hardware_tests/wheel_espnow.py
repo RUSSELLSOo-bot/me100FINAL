@@ -14,13 +14,24 @@
 #
 #   IDLE/TAMPERING -> STOLEN     load cell out of band for LC_MS
 #                                OR ultrasonic out of band for US_MS
-#                                OR sustained motion            (checked first)
+#                                OR sustained motion
+#                                OR (motion AND GPS > GPS_DISP_M from the armed spot
+#                                    for GPS_MS)                (checked first)
 #   IDLE -> TAMPERING            any out-of-band reading OR motion
 #   TAMPERING -> IDLE            none of those for 5 s
 #   STOLEN                       latched, tune plays + servo sweeps until disarmed
 #
-# Screen/handheld show the load in grams: abs(raw) / lc.cal (no tare).
+# Screen/handheld text (7 lines): state, load g + distance cm, IMU, lat, lon,
+# GPS status (distance from home + satellites), and why:
+#   STOLEN     "why LC+GPS"  latched cause(s), kept until disarmed
+#   TAMPERING  "? US"        what is out of range right now
+#   codes: LC load cell, US ultrasonic, MOT motion, GPS moved from home (with motion)
+# Load in grams: abs(raw) / lc.cal (no tare).
 # The state machine itself works on raw counts.
+#
+# GPS (PA1615D, gps.py) is optional: no fix (e.g. indoors) never blocks arming and never
+# counts as theft. The armed position is the fix at the end of ARMING; if there was no
+# fix then, the first fix after arming is used.
 import sys, time, math, network, espnow
 from time import ticks_ms, ticks_diff
 from machine import I2C, Pin
@@ -28,6 +39,7 @@ from loadCellFirm import HX711
 from ultrasonicFirm import Ultrasonic
 from lsm6dsox import LSM6DSOX
 from servo import Servo
+from gps import GPS
 import pwm_tunes
 
 # ---- Pins: Feather ESP32 V2 (no screen). 34-39 = input only.
@@ -38,6 +50,7 @@ US_TRIG, US_ECHO = 26, 4      # RCWL-1601 Trig, Echo
 I2C_SCL, I2C_SDA = 20, 22     # LSM6DSOX on the STEMMA QT port
 QT_POWER = 2                  # V2: GPIO2 switches the STEMMA QT port's power on
 BTN_PIN = 38                  # V2 user button SW38 (has its own pull-up)
+GPS_TX, GPS_RX = 8, 7         # board TX -> GPS RX, board RX <- GPS TX (pins labelled TX/RX)
 HAS_SCREEN = "ESP32S3" in sys.implementation._machine  # only the S3 TFT has the screen
 
 # ---- Thresholds -----------------------------------
@@ -52,6 +65,8 @@ ACCEL_TH = 0.15              # g above/below 1 g  (= 1.5 m/s^2)
 GYRO_TH = 10.0               # deg/s
 MOTION_MS, SUSTAINED_MS, GAP_MS = 300, 1000, 200
 CLEAR_MS = 5000
+GPS_DISP_M = 30.0            # metres from the armed position (GPS noise is ~5-10 m)
+GPS_MS = 2000                # displaced this long (~2 fixes at 1 Hz)
 
 # ---- Servo sweep while STOLEN (same as servo_speaker_test.py) --------------
 SERVO_SPEED = 180.0          # deg/s
@@ -66,6 +81,7 @@ if HAS_SCREEN:
     from screen import Screen
     scr = Screen()           # first: powers the IMU's STEMMA QT port (GPIO21)
     I2C_SCL, I2C_SDA, BTN_PIN = 41, 42, 0
+    GPS_TX, GPS_RX = 1, 2    # S3 TFT wiring (same as gps_display.py)
 else:
     Pin(QT_POWER, Pin.OUT, value=1)  # power the STEMMA QT port before talking to the IMU
     time.sleep_ms(100)
@@ -74,7 +90,7 @@ else:
 def show(text):              # screen if there is one; the terminal always
     print(text.replace("\n", " | "))
     if scr:
-        scr.show(text)
+        scr.show(text)       # picks the text size from the number of lines
 
 
 show("STARTING\nIMU...")
@@ -97,6 +113,7 @@ show("STARTING\nLOAD CELL\n(waiting\nfor HX711)")
 lc = HX711(HX_DT, HX_SCK, cal=1000.0)  # hangs here if the HX711 is not answering
 # no tare: grams shown = raw / cal (offset 0), so a clamp already loaded at power-up
 # still reads its real force. The state machine compares raw counts.
+gps = GPS(GPS_TX, GPS_RX)    # never waits: gps.update() reads what has arrived
 show("DISARMED\nBOOT=arm")
 
 # ---- ESP-NOW ----------------------------------------------------------------
@@ -147,6 +164,12 @@ def out_of_band(avg, x, band):
     return x is not None and m is not None and abs(x - m) > band
 
 
+def dist_m(lat1, lon1, lat2, lon2):  # metres; flat-earth is fine over a few km
+    dy = (lat2 - lat1) * 111320.0
+    dx = (lon2 - lon1) * 111320.0 * math.cos(math.radians((lat1 + lat2) / 2))
+    return math.sqrt(dx * dx + dy * dy)
+
+
 def go(new, why):
     global state, entered, servo_deg, servo_dir
     print("%s -> %s: %s" % (state, new, why))
@@ -163,6 +186,10 @@ raw = dist = None            # raw = latest HX711 counts, dist = latest good cm
 a = w = 0.0
 lc_avg, us_avg = MovingAvg(AVG_N), MovingAvg(AVG_N)
 cal_moved = False
+stolen_codes = []            # why it went STOLEN (kept until disarmed): LC US MOT GPS
+tamper_codes = []            # what is out of range right now while TAMPERING
+home = None                  # (lat, lon) where it was armed; None = no fix yet
+gps_m = None                 # metres from home (None = unknown)
 move_start, last_move = None, 0
 last_ping = last_draw = last_servo = 0
 servo_deg, servo_dir = float(SERVO_LOW), 1
@@ -188,6 +215,10 @@ try:
                 dist = d                        # keep last good reading
                 if not (armed and out_of_band(us_avg, d, US_BAND)):
                     us_avg.add(d)
+        gps.update()                            # non-blocking UART read + NMEA parse
+        fix = gps.valid and gps.lat is not None
+        # distance from home: kept up to date in every state, so it tracks a thief while STOLEN
+        gps_m = dist_m(home[0], home[1], gps.lat, gps.lon) if fix and home else None
         # IMU: a timeout must not stop the loop. On error: no motion data, retry in 1 s.
         a = w = 0.0
         if imu is None and ticks_diff(now, last_imu_try) >= 1000:
@@ -225,6 +256,7 @@ try:
             lc_avg.reset()                      # fresh baseline: clamp may have changed
             us_avg.reset()
             cal_moved = False
+            home = gps_m = None
             go("ARMING", src)
         elif cmd == b"DISARM" and state != "DISARMED":
             go("DISARMED", src)
@@ -244,9 +276,15 @@ try:
                     go("DISARMED", "no load cell reading")
                 else:
                     since.clear()
-                    go("IDLE", "LC avg=%d, US avg=%.1f cm" % (lc_avg.mean(), us_avg.mean()))
+                    home = (gps.lat, gps.lon) if fix else None
+                    go("IDLE", "LC avg=%d, US avg=%.1f cm, GPS %s" % (
+                        lc_avg.mean(), us_avg.mean(), "home set" if home else "no fix yet"))
 
         elif state in ("IDLE", "TAMPERING"):
+            if fix and home is None:            # no fix at arming: first fix becomes home
+                home = (gps.lat, gps.lon)
+                print("GPS home set: %.5f, %.5f" % home)
+            gps_trip = held("gps", gps_m is not None and gps_m > GPS_DISP_M, now) >= GPS_MS
             lc_out = out_of_band(lc_avg, raw, LC_BAND)
             us_out = out_of_band(us_avg, dist, US_BAND)
             lc_trip = held("lc", lc_out, now) >= LC_MS
@@ -255,9 +293,13 @@ try:
             sustained = motion_ms >= SUSTAINED_MS
             why = ", ".join(n for n, v in (("load cell", lc_trip), ("ultrasonic", us_trip),
                                            ("sustained motion", sustained), ("motion", motion),
+                                           ("GPS moved", gps_trip),
                                            ("load cell blip", lc_out), ("ultrasonic blip", us_out))
                             if v)
-            if lc_trip or us_trip or sustained:
+            tamper_codes = [c for c, v in (("LC", lc_out), ("US", us_out), ("MOT", motion)) if v]
+            if lc_trip or us_trip or sustained or (motion and gps_trip):
+                stolen_codes = [c for c, v in (("LC", lc_trip), ("US", us_trip), ("MOT", sustained),
+                                               ("GPS", motion and gps_trip)) if v]
                 go("STOLEN", why)
             elif state == "IDLE" and (lc_out or us_out or motion):
                 go("TAMPERING", why)
@@ -279,11 +321,28 @@ try:
         # ---- Screen + radio (4 Hz): the handheld shows the same text ----
         if ticks_diff(now, last_draw) >= 250:
             last_draw = now
-            text = "%s\n%s\n%s\n%s" % (
-                state[:10],
-                "--" if raw is None else "%.0f g" % abs(raw / lc.cal),
-                "no echo" if dist is None else "%.1f cm" % dist,
-                "IMU ERR" if imu is None else "A%.2f G%.0f" % (a, w))
+            # 7 lines, max 15 chars each (handheld text size 2):
+            #   state / load + distance / IMU / lat / lon / GPS status / why
+            if not gps.got_data:
+                lat_s, lon_s, gps_s = "--", "--", "GPS no data"   # check wiring / baud
+            elif not fix:
+                lat_s, lon_s, gps_s = "--", "--", "GPS srch sat%d" % gps.sats
+            else:
+                lat_s, lon_s = "%.5f" % gps.lat, "%.5f" % gps.lon
+                gps_s = ("sat%d" % gps.sats if gps_m is None
+                         else "%dm sat%d" % (gps_m, gps.sats))     # m = distance from home
+            if state == "STOLEN":
+                why_s = "why " + "+".join(stolen_codes)
+            elif state == "TAMPERING":
+                why_s = "? " + ("+".join(tamper_codes) or "quiet")
+            else:
+                why_s = ""
+            text = "\n".join((
+                state,
+                "%sg %s" % ("--" if raw is None else "%.0f" % abs(raw / lc.cal),
+                            "no echo" if dist is None else "%.1fcm" % dist),
+                "IMU ERR" if imu is None else "A%.2f G%.0f" % (a, w),
+                lat_s, lon_s, gps_s, why_s))
             show(text)                             # screen + terminal
             try:
                 e.send(HANDHELD_MAC, text, False)  # False = don't wait for an ack

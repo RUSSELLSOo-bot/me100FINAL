@@ -3,7 +3,8 @@
 # Needs screen.py on the board.
 #
 # BOOT button: wheel DISARMED -> sends ARM, anything else -> sends DISARM.
-# Shows "NO LINK" if nothing has arrived from the wheel for 3 s.
+# If nothing has arrived from the wheel for 3 s the last readings stay on screen and
+# the top line becomes "NO LINK <last state>".
 import network, espnow
 from time import ticks_ms, ticks_diff
 from machine import Pin
@@ -27,6 +28,7 @@ btn = Pin(0, Pin.IN, Pin.PULL_UP)
 
 state = None                 # wheel state, from the first line of its screen text
 last_rx = None
+last_text = "?"              # last screen text from the wheel (kept if the link drops)
 linked = False
 btn_prev = 1
 
@@ -40,10 +42,14 @@ while True:
             print("link up, wheel says:", text.replace("\n", " | "))
         state = text.split("\n")[0]
         last_rx, linked = ticks_ms(), True
-        scr.show(text)
+        last_text = text
+        scr.show(text)       # picks the text size from the number of lines
     elif linked and ticks_diff(ticks_ms(), last_rx) > LINK_TIMEOUT_MS:
         linked, state = False, None
-        scr.show("NO LINK")
+        # keep the last readings on screen; only the top line changes
+        lines = last_text.split("\n")
+        lines[0] = "NO LINK " + lines[0]
+        scr.show("\n".join(lines))
         print("link lost")
 
     b = btn.value()
