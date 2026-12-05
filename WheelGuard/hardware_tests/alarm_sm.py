@@ -39,7 +39,8 @@ us = Ultrasonic(9, 10)
 btn = Pin(0, Pin.IN, Pin.PULL_UP)
 scr.show("STARTING\nLOAD CELL\n(waiting\nfor HX711)")
 lc = HX711(5, 6, cal=1000.0) # hangs here if the HX711 is not answering
-lc.tare()                    # empty load cell at power-up
+# no tare: force is the raw reading / cal (offset 0), so a clamp already
+# loaded at power-up still reads its real force
 scr.show("DISARMED\nBOOT=arm")
 
 # ---- State ------------------------------------------------------------------

@@ -1,7 +1,7 @@
 # wheel_espnow.py - WHEEL board: sensors + state machine + alarm, talks to the handheld
 # over ESP-NOW. Run in Thonny (or save as main.py). Pair with handheld_espnow.py.
 # Needs loadCellFirm.py, ultrasonicFirm.py, lsm6dsox.py, screen.py, pwm_tunes.py,
-# bachnotes.py on the board.
+# bachnotes.py, servo.py on the board (screen.py only on the S3 TFT). Pins: see below.
 #
 # Radio: sends its screen text to the handheld 4x a second.
 #        receives b"ARM" / b"DISARM" from the handheld.
@@ -12,15 +12,25 @@
 #                                OR sustained motion            (checked first)
 #   IDLE -> TAMPERING            force warning OR motion OR separation
 #   TAMPERING -> IDLE            none of those for 5 s
-#   STOLEN                       latched, tune plays until disarmed
-import time, math, network, espnow
+#   STOLEN                       latched, tune plays + servo sweeps until disarmed
+import sys, time, math, network, espnow
 from time import ticks_ms, ticks_diff
 from machine import I2C, Pin
 from loadCellFirm import HX711
 from ultrasonicFirm import Ultrasonic
 from lsm6dsox import LSM6DSOX
-from screen import Screen
+from servo import Servo
 import pwm_tunes
+
+# ---- Pins: Feather ESP32 V2 (no screen). 34-39 = input only.
+# Speaker pin is SPEAKER_PIN in pwm_tunes.py (25).
+SERVO_PIN = 12
+HX_DT, HX_SCK = 32, 33        # HX711 DT, SCK
+US_TRIG, US_ECHO = 26, 4      # RCWL-1601 Trig, Echo
+I2C_SCL, I2C_SDA = 20, 22     # LSM6DSOX on the STEMMA QT port
+QT_POWER = 2                  # V2: GPIO2 switches the STEMMA QT port's power on
+BTN_PIN = 38                  # V2 user button SW38 (has its own pull-up)
+HAS_SCREEN = "ESP32S3" in sys.implementation._machine  # only the S3 TFT has the screen
 
 # ---- Thresholds -----------------------------------
 CAL_MS = 3000
@@ -33,21 +43,55 @@ MOTION_MS, SUSTAINED_MS, GAP_MS = 300, 1000, 200
 SEP_CM, SEP_MS = 3.0, 500
 CLEAR_MS = 5000
 
+# ---- Servo sweep while STOLEN (same as servo_speaker_test.py) --------------
+SERVO_SPEED = 180.0          # deg/s
+SERVO_LOW, SERVO_HIGH = 90, 180
+SERVO_STEP_MS = 20           # one new position per 50 Hz servo frame
+SERVO_PAUSE_MS = 300         # rest at each end
+
 # ---- Hardware ---------------------------------------------------------------
-scr = Screen()               # first: powers the IMU's STEMMA QT port
-scr.show("STARTING\nIMU...")
-i2c = I2C(0, scl=Pin(41), sda=Pin(42))
-imu = LSM6DSOX(i2c, address=0x6A if 0x6A in i2c.scan() else 0x6B)
-us = Ultrasonic(9, 10)
-btn = Pin(0, Pin.IN, Pin.PULL_UP)
-scr.show("STARTING\nLOAD CELL\n(waiting\nfor HX711)")
-lc = HX711(5, 6, cal=1000.0) # hangs here if the HX711 is not answering
-lc.tare()                    # empty load cell at power-up
-scr.show("DISARMED\nBOOT=arm")
+servo = Servo(SERVO_PIN)     # no pulses until STOLEN
+scr = None
+if HAS_SCREEN:
+    from screen import Screen
+    scr = Screen()           # first: powers the IMU's STEMMA QT port (GPIO21)
+    I2C_SCL, I2C_SDA, BTN_PIN = 41, 42, 0
+else:
+    Pin(QT_POWER, Pin.OUT, value=1)  # power the STEMMA QT port before talking to the IMU
+    time.sleep_ms(100)
+
+
+def show(text):              # screen if there is one; the terminal always
+    print(text.replace("\n", " | "))
+    if scr:
+        scr.show(text)
+
+
+show("STARTING\nIMU...")
+i2c = I2C(0, scl=Pin(I2C_SCL), sda=Pin(I2C_SDA), freq=100000)  # 100 kHz: more robust
+
+
+def imu_init():  # None if the IMU doesn't answer; the loop retries every second
+    try:
+        return LSM6DSOX(i2c, address=0x6A if 0x6A in i2c.scan() else 0x6B)
+    except OSError as err:
+        print("IMU not responding:", err)
+        return None
+
+
+imu = imu_init()
+last_imu_try = ticks_ms()
+us = Ultrasonic(US_TRIG, US_ECHO)
+btn = Pin(BTN_PIN, Pin.IN, Pin.PULL_UP if BTN_PIN == 0 else None)  # 38 has no internal pull-up
+show("STARTING\nLOAD CELL\n(waiting\nfor HX711)")
+lc = HX711(HX_DT, HX_SCK, cal=1000.0)  # hangs here if the HX711 is not answering
+# no tare: force is the raw reading / cal (offset 0), so a clamp already
+# loaded at power-up still reads its real force
+show("DISARMED\nBOOT=arm")
 
 # ---- ESP-NOW ----------------------------------------------------------------
 BCAST = b"\xff" * 6
-HANDHELD_MAC = b'\xb8\xf8b\xd7\x84\x04'  # handheld's MAC (BCAST = accept anyone)
+HANDHELD_MAC = b'\xd0\xcf\x13\t\x82@'  # handheld's MAC (BCAST = accept anyone)
 sta = network.WLAN(network.STA_IF)
 sta.active(True)
 sta.disconnect()
@@ -71,13 +115,15 @@ def held(name, cond, now):
 
 
 def go(new, why):
-    global state, entered
+    global state, entered, servo_deg, servo_dir
     print("%s -> %s: %s" % (state, new, why))
     state, entered = new, ticks_ms()
     if new == "STOLEN":
         pwm_tunes.start_tune()
+        servo_deg, servo_dir = float(SERVO_LOW), 1  # every alarm starts the sweep at LOW
     else:
         pwm_tunes.stop_tune()
+        servo.off()          # stop sweeping (signal held low)
 
 
 force = dist = None
@@ -85,7 +131,8 @@ a = w = 0.0
 f0 = d0 = None
 cal_f, cal_d, cal_moved = [], [], False
 move_start, last_move = None, 0
-last_ping = last_draw = 0
+last_ping = last_draw = last_servo = 0
+servo_deg, servo_dir = float(SERVO_LOW), 1
 btn_prev = 1
 print("DISARMED - press BOOT to arm")
 
@@ -101,10 +148,20 @@ try:
             d = us.cm()
             if d is not None:
                 dist = d                        # keep last good reading
-        ax, ay, az = imu.accel()
-        gx, gy, gz = imu.gyro()
-        a = abs(math.sqrt(ax * ax + ay * ay + az * az) - 1.0)
-        w = math.sqrt(gx * gx + gy * gy + gz * gz)
+        # IMU: a timeout must not stop the loop. On error: no motion data, retry in 1 s.
+        a = w = 0.0
+        if imu is None and ticks_diff(now, last_imu_try) >= 1000:
+            last_imu_try = now
+            imu = imu_init()
+        if imu is not None:
+            try:
+                ax, ay, az = imu.accel()
+                gx, gy, gz = imu.gyro()
+                a = abs(math.sqrt(ax * ax + ay * ay + az * az) - 1.0)
+                w = math.sqrt(gx * gx + gy * gy + gz * gz)
+            except OSError as err:
+                print("IMU read failed:", err)
+                imu, last_imu_try = None, now
 
         # Motion time; dips shorter than GAP_MS don't restart it (shaking crosses zero)
         if a > ACCEL_TH or w > GYRO_TH:
@@ -138,7 +195,9 @@ try:
                 cal_d.append(dist)
             cal_moved = cal_moved or motion_ms > MOTION_MS
             if ticks_diff(now, entered) >= CAL_MS:
-                if cal_moved:
+                if imu is None:
+                    go("DISARMED", "IMU not responding")
+                elif cal_moved:
                     go("DISARMED", "moved while arming")
                 elif not cal_d:
                     go("DISARMED", "no ultrasonic reading")
@@ -167,19 +226,33 @@ try:
             elif state == "TAMPERING" and held("quiet", not (warn or sep or motion), now) >= CLEAR_MS:
                 go("IDLE", "quiet for 5 s")
 
+        # ---- Servo sweep while STOLEN (non-blocking, like the tune) ----
+        dt = ticks_diff(now, last_servo)       # negative while pausing at an end
+        if state == "STOLEN" and dt >= SERVO_STEP_MS:
+            last_servo = now
+            servo.angle(servo_deg)
+            servo_deg += servo_dir * SERVO_SPEED * min(dt, 100) / 1000  # real elapsed time
+            if servo_deg >= SERVO_HIGH or servo_deg <= SERVO_LOW:     # turn around at the ends
+                servo_deg = max(SERVO_LOW, min(SERVO_HIGH, servo_deg))
+                servo_dir = -servo_dir
+                servo.angle(servo_deg)
+                last_servo = time.ticks_add(now, SERVO_PAUSE_MS)  # rest, then carry on
+
         # ---- Screen + radio (4 Hz): the handheld shows the same text ----
         if ticks_diff(now, last_draw) >= 250:
             last_draw = now
-            text = "%s\n%s g\n%s\nA%.2f G%.0f" % (
+            text = "%s\n%s g\n%s\n%s" % (
                 state[:10],
                 "--" if force is None else "%.0f" % force,
                 "no echo" if dist is None else "%.1f cm" % dist,
-                a, w)
-            scr.show(text)
+                "IMU ERR" if imu is None else "A%.2f G%.0f" % (a, w))
+            show(text)                             # screen + terminal
             try:
                 e.send(HANDHELD_MAC, text, False)  # False = don't wait for an ack
             except OSError:
                 pass                               # radio hiccup: next send in 250 ms
 finally:
     pwm_tunes.stop_tune()
+    servo.off()
+    servo.deinit()           # leaves GPIO12 held low (no jitter)
 

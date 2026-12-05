@@ -10,7 +10,7 @@ from machine import Pin
 from screen import Screen
 
 BCAST = b"\xff" * 6
-WHEEL_MAC = b'\xd0\xcf\x13\t\x82@'  # wheel's MAC (BCAST = accept anyone)
+WHEEL_MAC = b'\xb8\xf8b\xd7\x84\x04'  # wheel's MAC (BCAST = accept anyone)
 LINK_TIMEOUT_MS = 3000
 
 scr = Screen()
