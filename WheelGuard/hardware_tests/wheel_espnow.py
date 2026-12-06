@@ -18,14 +18,20 @@
 #                                OR (motion AND GPS > GPS_DISP_M from the armed spot
 #                                    for GPS_MS)                (checked first)
 #   IDLE -> TAMPERING            any out-of-band reading OR motion
+#                                OR tilt > TILT_DEG for TILT_MS (tilt alone never -> STOLEN)
 #   TAMPERING -> IDLE            none of those for 5 s
+#
+# Tilt = angle between the (smoothed) accelerometer vector now and its average during
+# ARMING, i.e. how far gravity's direction has moved in any axis. Rotation about the
+# vertical axis can't be seen this way (the gyro still sees it as motion).
 #   STOLEN                       latched, tune plays + servo sweeps until disarmed
 #
-# Screen/handheld text (7 lines): state, load g + distance cm, IMU, lat, lon,
+# Screen/handheld text (7 lines): state, load g + distance cm, tilt deg + gyro, lat, lon,
 # GPS status (distance from home + satellites), and why:
 #   STOLEN     "why LC+GPS"  latched cause(s), kept until disarmed
 #   TAMPERING  "? US"        what is out of range right now
-#   codes: LC load cell, US ultrasonic, MOT motion, GPS moved from home (with motion)
+#   codes: LC load cell, US ultrasonic, MOT motion, GPS moved from home (with motion),
+#          TILT tilted (TAMPERING only)
 # Load in grams: abs(raw) / lc.cal (no tare).
 # The state machine itself works on raw counts.
 #
@@ -57,9 +63,9 @@ HAS_SCREEN = "ESP32S3" in sys.implementation._machine  # only the S3 TFT has the
 CAL_MS = 3000
 AVG_N = 100                   # moving-average window, samples (both sensors ~10 Hz -> ~5 s)
 MIN_CAL_SAMPLES = 5          # arming fails with fewer readings than this from a sensor
-LC_BAND = 2000               # raw HX711 counts from the average (2 g at cal=1000)
+LC_BAND = 50000               # raw HX711 counts from the average (2 g at cal=1000)
 LC_MS = 500                  # load cell must stay out of band this long -> STOLEN
-US_BAND = 3.0                # cm from the average
+US_BAND = 10.0                # cm from the average
 US_MS = 500                  # ultrasonic must stay out of band this long -> STOLEN
 ACCEL_TH = 0.15              # g above/below 1 g  (= 1.5 m/s^2)
 GYRO_TH = 10.0               # deg/s
@@ -67,6 +73,9 @@ MOTION_MS, SUSTAINED_MS, GAP_MS = 300, 1000, 200
 CLEAR_MS = 5000
 GPS_DISP_M = 30.0            # metres from the armed position (GPS noise is ~5-10 m)
 GPS_MS = 2000                # displaced this long (~2 fixes at 1 Hz)
+TILT_DEG = 5.0              # degrees from the armed orientation -> TAMPERING
+TILT_MS = 500                # tilted this long (ignores bumps)
+TILT_SMOOTH = 0.2            # accel low-pass per loop (0..1, smaller = smoother)
 
 # ---- Servo sweep while STOLEN (same as servo_speaker_test.py) --------------
 SERVO_SPEED = 180.0          # deg/s
@@ -118,7 +127,7 @@ show("DISARMED\nBOOT=arm")
 
 # ---- ESP-NOW ----------------------------------------------------------------
 BCAST = b"\xff" * 6
-HANDHELD_MAC = b'\xd0\xcf\x13\t\x82@'  # handheld's MAC (BCAST = accept anyone)
+HANDHELD_MAC = b'\xb8\xf8b\xd7\x80\xfc'  # handheld's MAC (BCAST = accept anyone)
 sta = network.WLAN(network.STA_IF)
 sta.active(True)
 sta.disconnect()
@@ -170,6 +179,15 @@ def dist_m(lat1, lon1, lat2, lon2):  # metres; flat-earth is fine over a few km
     return math.sqrt(dx * dx + dy * dy)
 
 
+def angle_deg(u, v):  # angle between two 3-vectors, degrees
+    nu = math.sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+    nv = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if nu == 0 or nv == 0:
+        return None
+    c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (nu * nv)
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
 def go(new, why):
     global state, entered, servo_deg, servo_dir
     print("%s -> %s: %s" % (state, new, why))
@@ -186,6 +204,10 @@ raw = dist = None            # raw = latest HX711 counts, dist = latest good cm
 a = w = 0.0
 lc_avg, us_avg = MovingAvg(AVG_N), MovingAvg(AVG_N)
 cal_moved = False
+acc_f = None                 # smoothed accel vector [x, y, z] in g
+g_ref = None                 # armed orientation: average accel vector during ARMING
+cal_acc = [0.0, 0.0, 0.0, 0] # running x, y, z sums + count during ARMING
+tilt = None                  # degrees from g_ref (None before arming / no IMU)
 stolen_codes = []            # why it went STOLEN (kept until disarmed): LC US MOT GPS
 tamper_codes = []            # what is out of range right now while TAMPERING
 home = None                  # (lat, lon) where it was armed; None = no fix yet
@@ -230,9 +252,18 @@ try:
                 gx, gy, gz = imu.gyro()
                 a = abs(math.sqrt(ax * ax + ay * ay + az * az) - 1.0)
                 w = math.sqrt(gx * gx + gy * gy + gz * gz)
+                if acc_f is None:
+                    acc_f = [ax, ay, az]
+                else:                           # low-pass: vibration/bumps average out
+                    acc_f[0] += TILT_SMOOTH * (ax - acc_f[0])
+                    acc_f[1] += TILT_SMOOTH * (ay - acc_f[1])
+                    acc_f[2] += TILT_SMOOTH * (az - acc_f[2])
+                if state == "ARMING":           # armed orientation = average while arming
+                    cal_acc[0] += ax; cal_acc[1] += ay; cal_acc[2] += az; cal_acc[3] += 1
             except OSError as err:
                 print("IMU read failed:", err)
                 imu, last_imu_try = None, now
+        tilt = angle_deg(acc_f, g_ref) if (acc_f and g_ref and imu is not None) else None
 
         # Motion time; dips shorter than GAP_MS don't restart it (shaking crosses zero)
         if a > ACCEL_TH or w > GYRO_TH:
@@ -257,6 +288,7 @@ try:
             us_avg.reset()
             cal_moved = False
             home = gps_m = None
+            g_ref, cal_acc = None, [0.0, 0.0, 0.0, 0]
             go("ARMING", src)
         elif cmd == b"DISARM" and state != "DISARMED":
             go("DISARMED", src)
@@ -266,7 +298,7 @@ try:
             # the moving averages fill up from the sensor block above
             cal_moved = cal_moved or motion_ms > MOTION_MS
             if ticks_diff(now, entered) >= CAL_MS:
-                if imu is None:
+                if imu is None or cal_acc[3] == 0:
                     go("DISARMED", "IMU not responding")
                 elif cal_moved:
                     go("DISARMED", "moved while arming")
@@ -276,6 +308,8 @@ try:
                     go("DISARMED", "no load cell reading")
                 else:
                     since.clear()
+                    n = cal_acc[3]
+                    g_ref = (cal_acc[0] / n, cal_acc[1] / n, cal_acc[2] / n)
                     home = (gps.lat, gps.lon) if fix else None
                     go("IDLE", "LC avg=%d, US avg=%.1f cm, GPS %s" % (
                         lc_avg.mean(), us_avg.mean(), "home set" if home else "no fix yet"))
@@ -291,19 +325,23 @@ try:
             us_trip = held("us", us_out, now) >= US_MS
             motion = motion_ms >= MOTION_MS
             sustained = motion_ms >= SUSTAINED_MS
+            tilted = held("tilt", tilt is not None and tilt > TILT_DEG, now) >= TILT_MS
             why = ", ".join(n for n, v in (("load cell", lc_trip), ("ultrasonic", us_trip),
                                            ("sustained motion", sustained), ("motion", motion),
                                            ("GPS moved", gps_trip),
+                                           ("tilt %.0f deg" % (tilt or 0), tilted),
                                            ("load cell blip", lc_out), ("ultrasonic blip", us_out))
                             if v)
-            tamper_codes = [c for c, v in (("LC", lc_out), ("US", us_out), ("MOT", motion)) if v]
+            tamper_codes = [c for c, v in (("LC", lc_out), ("US", us_out), ("MOT", motion),
+                                           ("TILT", tilted)) if v]
             if lc_trip or us_trip or sustained or (motion and gps_trip):
                 stolen_codes = [c for c, v in (("LC", lc_trip), ("US", us_trip), ("MOT", sustained),
                                                ("GPS", motion and gps_trip)) if v]
                 go("STOLEN", why)
-            elif state == "IDLE" and (lc_out or us_out or motion):
+            elif state == "IDLE" and (lc_out or us_out or motion or tilted):  # tilt: never STOLEN
                 go("TAMPERING", why)
-            elif state == "TAMPERING" and held("quiet", not (lc_out or us_out or motion), now) >= CLEAR_MS:
+            elif state == "TAMPERING" and held("quiet", not (lc_out or us_out or motion or tilted),
+                                               now) >= CLEAR_MS:
                 go("IDLE", "quiet for 5 s")
 
         # ---- Servo sweep while STOLEN (non-blocking, like the tune) ----
@@ -322,7 +360,7 @@ try:
         if ticks_diff(now, last_draw) >= 250:
             last_draw = now
             # 7 lines, max 15 chars each (handheld text size 2):
-            #   state / load + distance / IMU / lat / lon / GPS status / why
+            #   state / load + distance / tilt + gyro / lat / lon / GPS status / why
             if not gps.got_data:
                 lat_s, lon_s, gps_s = "--", "--", "GPS no data"   # check wiring / baud
             elif not fix:
@@ -341,7 +379,8 @@ try:
                 state,
                 "%sg %s" % ("--" if raw is None else "%.0f" % abs(raw / lc.cal),
                             "no echo" if dist is None else "%.1fcm" % dist),
-                "IMU ERR" if imu is None else "A%.2f G%.0f" % (a, w),
+                "IMU ERR" if imu is None else "%s G%.0f" % (   # T = tilt deg since armed
+                    "T--" if tilt is None else "T%.0f" % tilt, w),
                 lat_s, lon_s, gps_s, why_s))
             show(text)                             # screen + terminal
             try:
@@ -352,4 +391,5 @@ finally:
     pwm_tunes.stop_tune()
     servo.off()
     servo.deinit()           # leaves GPIO12 held low (no jitter)
+
 
